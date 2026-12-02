@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code Statusline
 # Line 1: session info. Below: every rate limit (5h, 7d, per-model weekly)
-# rendered as cells in a 2-column grid.
+# rendered as cells in a 2-column grid. Last: the TokenMax quota for the 7d limit.
 
 set -euo pipefail
 
@@ -12,7 +12,15 @@ GREEN="\033[38;2;151;201;195m"
 YELLOW="\033[38;2;229;192;123m"
 RED="\033[38;2;224;108;117m"
 GRAY="\033[38;2;74;88;92m"
+PURPLE="\033[38;2;198;160;246m"   # quota marker in the 7d bar + quota label
 RESET="\033[0m"
+
+# ── TokenMax quota ──
+# Share (%) of the 7d limit to have used by the time it resets. The quota grows
+# linearly across the window: target × (elapsed / 7 days). 0 hides the quota.
+QUOTA_TARGET=${CLAUDE_QUOTA_TARGET:-100}
+[[ $QUOTA_TARGET =~ ^[0-9]+$ ]] || QUOTA_TARGET=100
+QUOTA_WINDOW_SEC=$(( 7 * 24 * 3600 ))
 
 color_for_pct() {
   local pct=$1
@@ -26,16 +34,23 @@ color_for_pct() {
 }
 
 # ── Progress bar (10 segments) ──
+# Optional 2nd arg: index of the segment to paint as the quota marker (-1 = none).
+# The marker keeps the same glyph and only changes color, so the bar stays 10 cells wide.
 progress_bar() {
-  local pct=$1
+  local pct=$1 marker=${2:--1}
   local filled=$(( pct / 10 ))
-  local empty=$(( 10 - filled ))
-  local color
+  (( filled > 10 )) && filled=10
+  local color glyph bar=""
   color=$(color_for_pct "$pct")
-  local bar=""
-  for ((i=0; i<filled; i++)); do bar+="▰"; done
-  for ((i=0; i<empty; i++)); do bar+="▱"; done
-  printf '%b%s%b' "$color" "$bar" "$RESET"
+  for ((i=0; i<10; i++)); do
+    if (( i < filled )); then glyph="▰"; else glyph="▱"; fi
+    if (( i == marker )); then
+      bar+="${PURPLE}${glyph}${color}"
+    else
+      bar+="$glyph"
+    fi
+  done
+  printf '%b' "${color}${bar}${RESET}"
 }
 
 # ── Line 1: Session info ──
@@ -145,6 +160,71 @@ format_reset() {
   epoch_to_tokyo "$epoch" "$fmt" | sed 's/AM/am/;s/PM/pm/'
 }
 
+# Set by set_quota when the 7d cell is rendered; empty means "no quota line".
+quota_pct=""      # quota at this moment, e.g. 70.2
+quota_remain=""   # seconds until the 7d reset
+quota_used=""     # actual 7d usage, e.g. 35.6
+
+set_quota() {
+  local reset_iso=$1 used=$2 reset_epoch now
+  (( QUOTA_TARGET > 0 )) || return 0
+  [ -n "$reset_iso" ] || return 0
+  reset_epoch=$(iso_to_epoch "$reset_iso")
+  [ -n "$reset_epoch" ] || return 0
+  now=$(date +%s)
+  quota_remain=$(( reset_epoch - now ))
+  quota_pct=$(awk -v t="$QUOTA_TARGET" -v r="$quota_remain" -v w="$QUOTA_WINDOW_SEC" \
+    'BEGIN { f = 1 - r / w; if (f < 0) f = 0; if (f > 1) f = 1; printf "%.1f", t * f }')
+  quota_used=$used
+}
+
+# Last bar segment that would be filled at the quota (same floor rule as progress_bar)
+quota_marker() {
+  [ -n "$quota_pct" ] || { printf '%s' -1; return 0; }
+  awk -v q="$quota_pct" 'BEGIN { m = int(q / 10) - 1; if (q > 0 && m < 0) m = 0; if (m > 9) m = 9; print m }'
+}
+
+format_duration() {
+  local s=$1
+  (( s < 0 )) && s=0
+  local d=$(( s / 86400 )) h=$(( s % 86400 / 3600 )) m=$(( s % 3600 / 60 ))
+  if (( d > 0 )); then
+    printf '%dd%dh' "$d" "$h"
+  elif (( h > 0 )); then
+    printf '%dh%02dm' "$h" "$m"
+  else
+    printf '%dm' "$m"
+  fi
+}
+
+# "🎯 ノルマ 70% │ 実績 36% (-34pt) │ 残り 1d11h で +64% (44%/日)"
+quota_line() {
+  [ -n "$quota_pct" ] || return 0
+  (( quota_remain > 0 )) || return 0
+  local q delta need rate used_int color
+  # Rate per day while a day or more is left; per hour in the last day,
+  # where a per-day figure (e.g. "192%/日" with 5h left) reads wrong.
+  read -r q delta need rate used_int < <(awk \
+    -v q="$quota_pct" -v u="$quota_used" -v t="$QUOTA_TARGET" -v r="$quota_remain" 'BEGIN {
+      need = t - u; if (need < 0) need = 0
+      if (r >= 86400) rate = sprintf("%.0f%%/日", need / (r / 86400))
+      else            rate = sprintf("%.1f%%/h", need / (r / 3600))
+      printf "%.0f %+.0f %.0f %s %.0f\n", q, u - q, need, rate, u }')
+  [ "$delta" = "-0" ] && delta="+0"
+  if (( need == 0 )); then
+    printf '%b' "${PURPLE}🎯 ノルマ達成${RESET}${sep}${GREEN}実績 ${used_int}% / 目標 ${QUOTA_TARGET}%${RESET}"
+    return 0
+  fi
+  if (( delta >= 0 )); then
+    color=$GREEN
+  elif (( delta > -10 )); then
+    color=$YELLOW
+  else
+    color=$RED
+  fi
+  printf '%b' "${PURPLE}🎯 ノルマ ${q}%${RESET}${sep}${color}実績 ${used_int}% (${delta}pt)${RESET}${sep}残り $(format_duration "$quota_remain") で +${need}% (${rate})"
+}
+
 # ── Usage cells ──
 # Every cell has the same shape — 1 emoji + fixed-width ASCII fields + a
 # 10-glyph bar — so columns line up without measuring emoji display width.
@@ -163,7 +243,12 @@ add_cell() {
   esac
   printf -v int "%.0f" "$pct" 2>/dev/null || int="${pct%%.*}"
   color=$(color_for_pct "$int")
-  bar=$(progress_bar "$int")
+  local marker=-1
+  if [ "$label" = "7d" ]; then
+    set_quota "$reset_iso" "$pct"
+    marker=$(quota_marker)
+  fi
+  bar=$(progress_bar "$int" "$marker")
   reset_str=$(format_reset "$reset_iso" "$fmt")
   # "↻ " sits outside the padded field so the padding stays ASCII-only
   local reset_field
@@ -197,7 +282,7 @@ if [ -n "$usage_json" ]; then
     | [ (if .kind == "session" then "5h"
          elif .kind == "weekly_all" then "7d"
          else (.scope.model.display_name // .scope.surface // "week") end),
-        .percent,
+        (.percent_precise // .percent),
         (.resets_at // "-"),
         (if .kind == "session" then "hour" else "day" end) ]
     | @tsv' 2>/dev/null || true)
@@ -212,7 +297,7 @@ if [ -n "$usage_json" ]; then
         ["Opus", .seven_day_opus, "day"], ["Sonnet", .seven_day_sonnet, "day"] ]
       | .[]
       | select(.[1] != null and .[1].utilization != null)
-      | [ .[0], .[1].utilization, (.[1].resets_at // "-"), .[2] ]
+      | [ .[0], (.[1].utilization_precise // .[1].utilization), (.[1].resets_at // "-"), .[2] ]
       | @tsv' 2>/dev/null || true)
   fi
 fi
@@ -226,3 +311,8 @@ for ((i = 0; i < ${#cells[@]}; i += 2)); do
   fi
   printf '\n%b' "$row"
 done
+
+quota=$(quota_line)
+if [ -n "$quota" ]; then
+  printf '\n%b' "$quota"
+fi
