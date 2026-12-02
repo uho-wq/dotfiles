@@ -249,7 +249,7 @@
         gcn = "git commit -nm";
         gp = "git pull";
         gsw = "git switch";
-        c = "claude --enable-auto-mode";
+        c = "claude --remote-control";
 				y = "yazi";
         lg = "lazygit";
         mk = "mkdir -p";
